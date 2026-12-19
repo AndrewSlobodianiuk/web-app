@@ -1,0 +1,66 @@
+# CI: зібрати образ -> push в ECR -> записати новий тег у репозиторій manifests.
+# CD: Argo CD бачить коміт і сам оновлює кластер (GitOps), тому CI не має доступу до EKS.
+# Потрібно в Settings -> Secrets and variables -> Actions:
+#   Variables: AWS_ROLE_ARN, MANIFESTS_REPO (owner/name)
+#   Secrets:   MANIFESTS_TOKEN (fine-grained токен, Contents: Read and write лише на manifests)
+name: build-and-deploy
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: app-repo
+  VALUES_FILE: values.yaml
+
+permissions:
+  contents: read
+  id-token: write # вхід в AWS через OIDC
+
+concurrency:
+  group: build-and-deploy
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
+        run: |
+          docker build -t "$IMAGE:$GITHUB_SHA" .
+          docker push "$IMAGE:$GITHUB_SHA"
+
+      # Вбудований GITHUB_TOKEN не має доступу до інших репозиторіїв, тому окремий токен
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ vars.MANIFESTS_REPO }}
+          token: ${{ secrets.MANIFESTS_TOKEN }}
+          path: manifests
+
+      - name: Update image in Helm chart
+        working-directory: manifests
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
+        run: |
+          yq -i '.image.repository = strenv(IMAGE) | .image.tag = strenv(GITHUB_SHA)' "$VALUES_FILE"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$VALUES_FILE"
+          git diff --cached --quiet && exit 0
+          git commit -m "deploy: $GITHUB_SHA"
+          git pull --rebase
+          git push
